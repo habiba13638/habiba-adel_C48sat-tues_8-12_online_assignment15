@@ -21,6 +21,11 @@ type signUpBody = {
   phone?: string;
 };
 
+type googleSignInBody = {
+  idToken?: string;
+  accessToken?: string;
+};
+
 const userEnvConfig = envConfig.jwt.user;
 
 class AuthenticationService {
@@ -118,13 +123,13 @@ class AuthenticationService {
     return updatedUser;
   }
 
- buildTokens(user: Partial<IUser> & { _id?: any; role?: string }) {
+  buildTokens(user: Partial<IUser> & { _id?: any; role?: string }) {
     const payload = {
       _id: user._id,
       email: user.email,
       role: user.role || roleEnum.USER,
     };
-    
+
     const accessToken = this.tokenService.generateToken({
       payload,
       secret: userEnvConfig.accessSignature,
@@ -172,6 +177,91 @@ class AuthenticationService {
     }
 
     return this.buildTokens(isEmailExist as any);
+  }
+
+  async googleSignIn(body: googleSignInBody) {
+    const { idToken, accessToken } = body;
+
+    if (!idToken && !accessToken) {
+      throw new BadRequestException(
+        "Google idToken or accessToken is required",
+        null,
+        "MISSING_GOOGLE_TOKEN"
+      );
+    }
+
+    let email: string | undefined;
+    let givenName = "Google";
+    let familyName = "User";
+    let picture: string | undefined;
+    let emailVerified = false;
+
+    if (idToken) {
+      const response = await fetch(
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
+      );
+      if (!response.ok) {
+        throw new BadRequestException(
+          "Invalid Google token",
+          null,
+          "INVALID_GOOGLE_TOKEN"
+        );
+      }
+      const info: any = await response.json();
+      email = info.email;
+      givenName = info.given_name || givenName;
+      familyName = info.family_name || familyName;
+      picture = info.picture;
+      emailVerified = info.email_verified === "true" || info.email_verified === true;
+    } else if (accessToken) {
+      const response = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!response.ok) {
+        throw new BadRequestException(
+          "Invalid Google access token",
+          null,
+          "INVALID_GOOGLE_TOKEN"
+        );
+      }
+      const info: any = await response.json();
+      email = info.email;
+      givenName = info.given_name || givenName;
+      familyName = info.family_name || familyName;
+      picture = info.picture;
+      emailVerified = Boolean(info.email_verified);
+    }
+
+    if (!email) {
+      throw new BadRequestException(
+        "Google account email not found",
+        null,
+        "GOOGLE_EMAIL_MISSING"
+      );
+    }
+
+    let user: any = await this.userRepo.findOneDocument({ email });
+
+    if (!user) {
+      const randomPassword = await this.securityService.hash(
+        crypto.randomBytes(24).toString("hex")
+      );
+      user = await this.userRepo.createDocument({
+        firstName: givenName,
+        lastName: familyName,
+        email,
+        password: randomPassword,
+        profilePicture: picture,
+        isEmailVerified: emailVerified || true,
+      } as any);
+    } else if (!user.isEmailVerified && emailVerified) {
+      user = await this.userRepo.updateOneDocument(
+        { email },
+        { $set: { isEmailVerified: true } }
+      );
+    }
+
+    return this.buildTokens(user);
   }
 
   private async blacklistToken(token: string, tokenType: tokenTypeEnum) {
